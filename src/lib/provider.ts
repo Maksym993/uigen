@@ -1,17 +1,21 @@
 import { anthropic } from "@ai-sdk/anthropic";
-import {
-  LanguageModelV1,
-  LanguageModelV1StreamPart,
-  LanguageModelV1Message,
-} from "@ai-sdk/provider";
+import { LanguageModelV2 } from "@ai-sdk/provider";
 
 const MODEL = "claude-haiku-4-5";
 
-export class MockLanguageModel implements LanguageModelV1 {
-  readonly specificationVersion = "v1" as const;
+type StreamPart =
+  | { type: "stream-start"; warnings: [] }
+  | { type: "text-start"; id: string }
+  | { type: "text-delta"; id: string; delta: string }
+  | { type: "text-end"; id: string }
+  | { type: "tool-call"; toolCallId: string; toolName: string; input: string }
+  | { type: "finish"; finishReason: "tool-calls" | "stop"; usage: { inputTokens: number; outputTokens: number; totalTokens: number } };
+
+export class MockLanguageModel implements LanguageModelV2 {
+  readonly specificationVersion = "v2" as const;
   readonly provider = "mock";
   readonly modelId: string;
-  readonly defaultObjectGenerationMode = "tool" as const;
+  readonly supportedUrls = {};
 
   constructor(modelId: string) {
     this.modelId = modelId;
@@ -21,18 +25,16 @@ export class MockLanguageModel implements LanguageModelV1 {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  private extractUserPrompt(messages: LanguageModelV1Message[]): string {
-    // Find the last user message
+  private extractUserPrompt(messages: any[]): string {
     for (let i = messages.length - 1; i >= 0; i--) {
       const message = messages[i];
       if (message.role === "user") {
         const content = message.content;
         if (Array.isArray(content)) {
-          // Extract text from content parts
-          const textParts = content
-            .filter((part: any) => part.type === "text")
-            .map((part: any) => part.text);
-          return textParts.join(" ");
+          return content
+            .filter((p: any) => p.type === "text")
+            .map((p: any) => p.text)
+            .join(" ");
         } else if (typeof content === "string") {
           return content;
         }
@@ -41,27 +43,14 @@ export class MockLanguageModel implements LanguageModelV1 {
     return "";
   }
 
-  private getLastToolResult(messages: LanguageModelV1Message[]): any {
-    // Find the last tool message
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "tool") {
-        const content = messages[i].content;
-        if (Array.isArray(content) && content.length > 0) {
-          return content[0];
-        }
-      }
-    }
-    return null;
-  }
-
   private async *generateMockStream(
-    messages: LanguageModelV1Message[],
+    messages: any[],
     userPrompt: string
-  ): AsyncGenerator<LanguageModelV1StreamPart> {
-    // Count tool messages to determine which step we're on
-    const toolMessageCount = messages.filter((m) => m.role === "tool").length;
+  ): AsyncGenerator<StreamPart> {
+    const toolMessageCount = messages.filter(
+      (m) => m.role === "tool" || (m.role === "assistant" && Array.isArray(m.content) && m.content.some((p: any) => p.type === "tool-result"))
+    ).length;
 
-    // Determine component type from the original user prompt
     const promptLower = userPrompt.toLowerCase();
     let componentType = "counter";
     let componentName = "Counter";
@@ -69,128 +58,89 @@ export class MockLanguageModel implements LanguageModelV1 {
     if (promptLower.includes("form")) {
       componentType = "form";
       componentName = "ContactForm";
-    } else if (promptLower.includes("card")) {
+    } else if (promptLower.includes("card") || promptLower.includes("kart")) {
       componentType = "card";
       componentName = "Card";
     }
 
-    // Step 1: Create component file
+    yield { type: "stream-start", warnings: [] };
+
     if (toolMessageCount === 1) {
       const text = `I'll create a ${componentName} component for you.`;
+      yield { type: "text-start", id: "t1" };
       for (const char of text) {
-        yield { type: "text-delta", textDelta: char };
-        await this.delay(25);
+        yield { type: "text-delta", id: "t1", delta: char };
+        await this.delay(20);
       }
-
+      yield { type: "text-end", id: "t1" };
       yield {
         type: "tool-call",
-        toolCallType: "function",
-        toolCallId: `call_1`,
+        toolCallId: "call_1",
         toolName: "str_replace_editor",
-        args: JSON.stringify({
+        input: JSON.stringify({
           command: "create",
           path: `/components/${componentName}.jsx`,
           file_text: this.getComponentCode(componentType),
         }),
       };
-
-      yield {
-        type: "finish",
-        finishReason: "tool-calls",
-        usage: {
-          promptTokens: 50,
-          completionTokens: 30,
-        },
-      };
+      yield { type: "finish", finishReason: "tool-calls", usage: { inputTokens: 50, outputTokens: 30, totalTokens: 80 } };
       return;
     }
 
-    // Step 2: Enhance component
     if (toolMessageCount === 2) {
       const text = `Now let me enhance the component with better styling.`;
+      yield { type: "text-start", id: "t1" };
       for (const char of text) {
-        yield { type: "text-delta", textDelta: char };
-        await this.delay(25);
+        yield { type: "text-delta", id: "t1", delta: char };
+        await this.delay(20);
       }
-
+      yield { type: "text-end", id: "t1" };
       yield {
         type: "tool-call",
-        toolCallType: "function",
-        toolCallId: `call_2`,
+        toolCallId: "call_2",
         toolName: "str_replace_editor",
-        args: JSON.stringify({
+        input: JSON.stringify({
           command: "str_replace",
           path: `/components/${componentName}.jsx`,
           old_str: this.getOldStringForReplace(componentType),
           new_str: this.getNewStringForReplace(componentType),
         }),
       };
-
-      yield {
-        type: "finish",
-        finishReason: "tool-calls",
-        usage: {
-          promptTokens: 50,
-          completionTokens: 30,
-        },
-      };
+      yield { type: "finish", finishReason: "tool-calls", usage: { inputTokens: 50, outputTokens: 30, totalTokens: 80 } };
       return;
     }
 
-    // Step 3: Create App.jsx
     if (toolMessageCount === 0) {
-      const text = `This is a static response. You can place an Anthropic API key in the .env file to use the Anthropic API for component generation. Let me create an App.jsx file to display the component.`;
+      const text = `This is a static response. Set an Anthropic API key in .env to use Claude. Let me create an App.jsx to display the component.`;
+      yield { type: "text-start", id: "t1" };
       for (const char of text) {
-        yield { type: "text-delta", textDelta: char };
-        await this.delay(15);
+        yield { type: "text-delta", id: "t1", delta: char };
+        await this.delay(12);
       }
-
+      yield { type: "text-end", id: "t1" };
       yield {
         type: "tool-call",
-        toolCallType: "function",
-        toolCallId: `call_3`,
+        toolCallId: "call_3",
         toolName: "str_replace_editor",
-        args: JSON.stringify({
+        input: JSON.stringify({
           command: "create",
           path: "/App.jsx",
           file_text: this.getAppCode(componentName),
         }),
       };
-
-      yield {
-        type: "finish",
-        finishReason: "tool-calls",
-        usage: {
-          promptTokens: 50,
-          completionTokens: 30,
-        },
-      };
+      yield { type: "finish", finishReason: "tool-calls", usage: { inputTokens: 50, outputTokens: 30, totalTokens: 80 } };
       return;
     }
 
-    // Step 4: Final summary (no tool call)
     if (toolMessageCount >= 3) {
-      const text = `Perfect! I've created:
-
-1. **${componentName}.jsx** - A fully-featured ${componentType} component
-2. **App.jsx** - The main app file that displays the component
-
-The component is now ready to use. You can see the preview on the right side of the screen.`;
-
+      const text = `Perfect! I've created:\n\n1. **${componentName}.jsx** - A fully-featured ${componentType} component\n2. **App.jsx** - The main app file\n\nThe component is now ready to use.`;
+      yield { type: "text-start", id: "t1" };
       for (const char of text) {
-        yield { type: "text-delta", textDelta: char };
-        await this.delay(30);
+        yield { type: "text-delta", id: "t1", delta: char };
+        await this.delay(25);
       }
-
-      yield {
-        type: "finish",
-        finishReason: "stop",
-        usage: {
-          promptTokens: 50,
-          completionTokens: 50,
-        },
-      };
-      return;
+      yield { type: "text-end", id: "t1" };
+      yield { type: "finish", finishReason: "stop", usage: { inputTokens: 50, outputTokens: 50, totalTokens: 100 } };
     }
   }
 
@@ -200,81 +150,51 @@ The component is now ready to use. You can see the preview on the right side of 
         return `import React, { useState } from 'react';
 
 const ContactForm = () => {
-  const [formData, setFormData] = useState({
-    name: '',
-    email: '',
-    message: ''
-  });
+  const [formData, setFormData] = useState({ name: '', email: '', message: '' });
+  const [sent, setSent] = useState(false);
 
-  const handleChange = (e) => {
-    setFormData({
-      ...formData,
-      [e.target.name]: e.target.value
-    });
-  };
-
-  const handleSubmit = (e) => {
-    e.preventDefault();
-    console.log('Form submitted:', formData);
-    // Handle form submission here
-  };
+  const handleChange = (e) => setFormData({ ...formData, [e.target.name]: e.target.value });
+  const handleSubmit = (e) => { e.preventDefault(); setSent(true); };
 
   return (
-    <div className="max-w-md mx-auto p-6 bg-white rounded-lg shadow-md">
-      <h2 className="text-2xl font-bold mb-6">Contact Us</h2>
-      <form onSubmit={handleSubmit} className="space-y-4">
-        <div>
-          <label htmlFor="name" className="block text-sm font-medium text-gray-700 mb-1">
-            Name
-          </label>
-          <input
-            type="text"
-            id="name"
-            name="name"
-            value={formData.name}
-            onChange={handleChange}
-            required
-            className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-          />
-        </div>
-        
-        <div>
-          <label htmlFor="email" className="block text-sm font-medium text-gray-700 mb-1">
-            Email
-          </label>
-          <input
-            type="email"
-            id="email"
-            name="email"
-            value={formData.email}
-            onChange={handleChange}
-            required
-            className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-          />
-        </div>
-        
-        <div>
-          <label htmlFor="message" className="block text-sm font-medium text-gray-700 mb-1">
-            Message
-          </label>
-          <textarea
-            id="message"
-            name="message"
-            value={formData.message}
-            onChange={handleChange}
-            required
-            rows={4}
-            className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
-          />
-        </div>
-        
-        <button
-          type="submit"
-          className="w-full bg-blue-500 text-white py-2 px-4 rounded-md hover:bg-blue-600 transition-colors"
-        >
-          Send Message
-        </button>
-      </form>
+    <div className="relative bg-gradient-to-br from-slate-900 to-slate-950 rounded-3xl p-8 ring-1 ring-white/10 overflow-hidden max-w-md w-full">
+      <div className="absolute -top-24 -right-24 w-64 h-64 bg-violet-600/20 rounded-full blur-3xl pointer-events-none" />
+      <div className="absolute -bottom-16 -left-16 w-48 h-48 bg-indigo-600/15 rounded-full blur-3xl pointer-events-none" />
+      <div className="relative">
+        <span className="inline-block text-[10px] font-semibold tracking-widest uppercase text-violet-400 bg-violet-500/10 border border-violet-500/20 px-3 py-1 rounded-full mb-5">
+          Get in touch
+        </span>
+        <h2 className="text-2xl font-black tracking-tight text-white mb-1">Send us a message</h2>
+        <p className="text-slate-400 text-sm mb-7">We'll get back to you within 24 hours.</p>
+        {sent ? (
+          <div className="flex items-center gap-3 bg-emerald-500/10 border border-emerald-500/20 rounded-2xl px-5 py-4">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <p className="text-emerald-300 text-sm font-medium">Message sent — thank you!</p>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label className="block text-xs font-semibold tracking-wide text-slate-400 uppercase mb-1.5">Name</label>
+              <input type="text" name="name" value={formData.name} onChange={handleChange} required placeholder="Your name"
+                className="w-full px-4 py-3 bg-white/5 border border-white/10 text-white placeholder:text-white/25 rounded-xl focus:outline-none focus:ring-2 focus:ring-violet-500/40 focus:border-violet-500/50 transition-all text-sm" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold tracking-wide text-slate-400 uppercase mb-1.5">Email</label>
+              <input type="email" name="email" value={formData.email} onChange={handleChange} required placeholder="you@example.com"
+                className="w-full px-4 py-3 bg-white/5 border border-white/10 text-white placeholder:text-white/25 rounded-xl focus:outline-none focus:ring-2 focus:ring-violet-500/40 focus:border-violet-500/50 transition-all text-sm" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold tracking-wide text-slate-400 uppercase mb-1.5">Message</label>
+              <textarea name="message" value={formData.message} onChange={handleChange} required rows={4} placeholder="What's on your mind?"
+                className="w-full px-4 py-3 bg-white/5 border border-white/10 text-white placeholder:text-white/25 rounded-xl focus:outline-none focus:ring-2 focus:ring-violet-500/40 focus:border-violet-500/50 transition-all text-sm resize-none" />
+            </div>
+            <button type="submit"
+              className="w-full py-3 bg-gradient-to-r from-violet-600 to-purple-600 text-white font-semibold rounded-xl hover:opacity-90 hover:scale-[1.01] active:scale-[0.99] transition-all duration-150 shadow-[0_4px_20px_rgba(139,92,246,0.35)] text-sm">
+              Send Message →
+            </button>
+          </form>
+        )}
+      </div>
     </div>
   );
 };
@@ -284,29 +204,26 @@ export default ContactForm;`;
       case "card":
         return `import React from 'react';
 
-const Card = ({ 
-  title = "Welcome to Our Service", 
-  description = "Discover amazing features and capabilities that will transform your experience.",
-  imageUrl,
-  actions 
-}) => {
+const Card = ({ title = "Ship faster than ever", description = "The all-in-one platform that helps modern teams design, build, and launch remarkable products.", badge = "New" }) => {
   return (
-    <div className="bg-white rounded-lg shadow-md overflow-hidden">
-      {imageUrl && (
-        <img 
-          src={imageUrl} 
-          alt={title}
-          className="w-full h-48 object-cover"
-        />
-      )}
-      <div className="p-6">
-        <h3 className="text-xl font-semibold mb-2">{title}</h3>
-        <p className="text-gray-600 mb-4">{description}</p>
-        {actions && (
-          <div className="mt-4">
-            {actions}
-          </div>
-        )}
+    <div className="relative bg-gradient-to-br from-slate-900 to-slate-950 rounded-3xl p-8 ring-1 ring-white/10 overflow-hidden max-w-sm w-full">
+      <div className="absolute -top-20 -right-20 w-56 h-56 bg-violet-600/25 rounded-full blur-3xl pointer-events-none" />
+      <div className="absolute bottom-0 left-0 w-40 h-40 bg-indigo-600/15 rounded-full blur-3xl pointer-events-none" />
+      <div className="relative">
+        <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold tracking-widest uppercase text-violet-400 bg-violet-500/10 border border-violet-500/20 px-3 py-1 rounded-full mb-6">
+          <span className="w-1.5 h-1.5 rounded-full bg-violet-400" />
+          {badge}
+        </span>
+        <h3 className="text-2xl font-black tracking-tight leading-[1.1] text-white mb-3">{title}</h3>
+        <p className="text-slate-400 text-sm leading-relaxed mb-7">{description}</p>
+        <div className="flex items-center gap-3">
+          <button className="flex-1 py-3 bg-gradient-to-r from-violet-600 to-purple-600 text-white text-sm font-semibold rounded-xl hover:opacity-90 hover:scale-[1.02] active:scale-[0.98] transition-all duration-150 shadow-[0_4px_20px_rgba(139,92,246,0.35)]">
+            Get Started
+          </button>
+          <button className="px-4 py-3 border border-white/10 text-slate-300 text-sm font-semibold rounded-xl hover:bg-white/5 transition-colors">
+            Learn more
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -319,42 +236,30 @@ export default Card;`;
 
 const Counter = () => {
   const [count, setCount] = useState(0);
-
-  const increment = () => {
-    setCount(count + 1);
-  };
-
-  const decrement = () => {
-    setCount(count - 1);
-  };
-
-  const reset = () => {
-    setCount(0);
-  };
-
+  const isPositive = count > 0;
+  const isNegative = count < 0;
   return (
-    <div className="flex flex-col items-center p-6 bg-white rounded-lg shadow-md">
-      <h2 className="text-2xl font-bold mb-4">Counter</h2>
-      <div className="text-4xl font-bold mb-6">{count}</div>
-      <div className="flex gap-4">
-        <button 
-          onClick={decrement}
-          className="px-4 py-2 bg-red-500 text-white rounded hover:bg-red-600 transition-colors"
-        >
-          Decrease
-        </button>
-        <button 
-          onClick={reset}
-          className="px-4 py-2 bg-gray-500 text-white rounded hover:bg-gray-600 transition-colors"
-        >
-          Reset
-        </button>
-        <button 
-          onClick={increment}
-          className="px-4 py-2 bg-green-500 text-white rounded hover:bg-green-600 transition-colors"
-        >
-          Increase
-        </button>
+    <div className="relative bg-gradient-to-br from-slate-900 to-slate-950 rounded-3xl p-8 ring-1 ring-white/10 overflow-hidden max-w-xs w-full">
+      <div className="absolute -top-16 -right-16 w-48 h-48 bg-violet-600/20 rounded-full blur-3xl pointer-events-none" />
+      <div className="relative text-center">
+        <span className="text-[10px] font-semibold tracking-widest uppercase text-slate-500">Counter</span>
+        <div className={\`mt-4 text-7xl font-black tracking-tighter transition-colors duration-300 \${isPositive ? 'text-violet-400' : isNegative ? 'text-rose-400' : 'text-white'}\`}>
+          {count > 0 ? '+' : ''}{count}
+        </div>
+        <div className="mt-8 flex gap-2 justify-center">
+          <button onClick={() => setCount(c => c - 1)}
+            className="w-11 h-11 rounded-xl bg-white/5 border border-white/10 text-slate-300 text-lg font-bold hover:bg-rose-500/20 hover:border-rose-500/30 hover:text-rose-300 active:scale-95 transition-all duration-150">
+            −
+          </button>
+          <button onClick={() => setCount(0)}
+            className="px-4 h-11 rounded-xl bg-white/5 border border-white/10 text-slate-400 text-xs font-semibold tracking-wide uppercase hover:bg-white/10 active:scale-95 transition-all duration-150">
+            Reset
+          </button>
+          <button onClick={() => setCount(c => c + 1)}
+            className="w-11 h-11 rounded-xl bg-white/5 border border-white/10 text-slate-300 text-lg font-bold hover:bg-violet-500/20 hover:border-violet-500/30 hover:text-violet-300 active:scale-95 transition-all duration-150">
+            +
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -366,23 +271,17 @@ export default Counter;`;
 
   private getOldStringForReplace(componentType: string): string {
     switch (componentType) {
-      case "form":
-        return "    console.log('Form submitted:', formData);";
-      case "card":
-        return '      <div className="p-6">';
-      default:
-        return "  const increment = () => setCount(count + 1);";
+      case "form": return "        <span className=\"inline-block text-[10px] font-semibold tracking-widest uppercase text-violet-400 bg-violet-500/10 border border-violet-500/20 px-3 py-1 rounded-full mb-5\">";
+      case "card": return "        <span className=\"inline-flex items-center gap-1.5 text-[10px] font-semibold tracking-widest uppercase text-violet-400 bg-violet-500/10 border border-violet-500/20 px-3 py-1 rounded-full mb-6\">";
+      default: return "        <span className=\"text-[10px] font-semibold tracking-widest uppercase text-slate-500\">Counter</span>";
     }
   }
 
   private getNewStringForReplace(componentType: string): string {
     switch (componentType) {
-      case "form":
-        return "    console.log('Form submitted:', formData);\n    alert('Thank you! We\\'ll get back to you soon.');";
-      case "card":
-        return '      <div className="p-6 hover:bg-gray-50 transition-colors">';
-      default:
-        return "  const increment = () => setCount(prev => prev + 1);";
+      case "form": return "        <span className=\"inline-block text-[10px] font-semibold tracking-widest uppercase text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1 rounded-full mb-5\">";
+      case "card": return "        <span className=\"inline-flex items-center gap-1.5 text-[10px] font-semibold tracking-widest uppercase text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-3 py-1 rounded-full mb-6\">";
+      default: return "        <span className=\"text-[10px] font-semibold tracking-widest uppercase text-violet-400\">Counter</span>";
     }
   }
 
@@ -392,100 +291,73 @@ export default Counter;`;
 
 export default function App() {
   return (
-    <div className="min-h-screen bg-gray-100 flex items-center justify-center p-8">
-      <div className="w-full max-w-md">
-        <Card 
-          title="Amazing Product"
-          description="This is a fantastic product that will change your life. Experience the difference today!"
-          actions={
-            <button className="bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600 transition-colors">
-              Learn More
-            </button>
-          }
-        />
-      </div>
+    <div className="min-h-screen bg-[#070711] flex items-center justify-center p-8">
+      <Card />
     </div>
   );
 }`;
     }
+    if (componentName === "ContactForm") {
+      return `import ContactForm from '@/components/ContactForm';
 
+export default function App() {
+  return (
+    <div className="min-h-screen bg-[#070711] flex items-center justify-center p-8">
+      <ContactForm />
+    </div>
+  );
+}`;
+    }
     return `import ${componentName} from '@/components/${componentName}';
 
 export default function App() {
   return (
-    <div className="min-h-screen bg-gray-100 flex items-center justify-center p-8">
-      <div className="w-full max-w-md">
-        <${componentName} />
-      </div>
+    <div className="min-h-screen bg-[#070711] flex items-center justify-center p-8">
+      <${componentName} />
     </div>
   );
 }`;
   }
 
-  async doGenerate(
-    options: Parameters<LanguageModelV1["doGenerate"]>[0]
-  ): Promise<Awaited<ReturnType<LanguageModelV1["doGenerate"]>>> {
+  async doGenerate(options: Parameters<LanguageModelV2["doGenerate"]>[0]): Promise<Awaited<ReturnType<LanguageModelV2["doGenerate"]>>> {
     const userPrompt = this.extractUserPrompt(options.prompt);
-
-    // Collect all stream parts
-    const parts: LanguageModelV1StreamPart[] = [];
-    for await (const part of this.generateMockStream(
-      options.prompt,
-      userPrompt
-    )) {
+    const parts: StreamPart[] = [];
+    for await (const part of this.generateMockStream(options.prompt, userPrompt)) {
       parts.push(part);
     }
 
-    // Build response from parts
     const textParts = parts
       .filter((p) => p.type === "text-delta")
-      .map((p) => (p as any).textDelta)
+      .map((p) => (p as any).delta)
       .join("");
 
     const toolCalls = parts
       .filter((p) => p.type === "tool-call")
-      .map((p) => ({
-        toolCallType: "function" as const,
-        toolCallId: (p as any).toolCallId,
-        toolName: (p as any).toolName,
-        args: (p as any).args,
-      }));
+      .map((p) => p as any);
 
-    // Get finish reason from finish part
     const finishPart = parts.find((p) => p.type === "finish") as any;
-    const finishReason = finishPart?.finishReason || "stop";
+
+    const content: any[] = [];
+    if (textParts) content.push({ type: "text", text: textParts });
+    for (const tc of toolCalls) content.push(tc);
 
     return {
-      text: textParts,
-      toolCalls,
-      finishReason: finishReason as any,
-      usage: {
-        promptTokens: 100,
-        completionTokens: 200,
-      },
+      content,
+      finishReason: finishPart?.finishReason ?? "stop",
+      usage: finishPart?.usage ?? { inputTokens: 100, outputTokens: 200, totalTokens: 300 },
       warnings: [],
-      rawCall: {
-        rawPrompt: options.prompt,
-        rawSettings: {
-          maxTokens: options.maxTokens,
-          temperature: options.temperature,
-        },
-      },
     };
   }
 
-  async doStream(
-    options: Parameters<LanguageModelV1["doStream"]>[0]
-  ): Promise<Awaited<ReturnType<LanguageModelV1["doStream"]>>> {
+  async doStream(options: Parameters<LanguageModelV2["doStream"]>[0]): Promise<Awaited<ReturnType<LanguageModelV2["doStream"]>>> {
     const userPrompt = this.extractUserPrompt(options.prompt);
     const self = this;
 
-    const stream = new ReadableStream<LanguageModelV1StreamPart>({
+    const stream = new ReadableStream<StreamPart>({
       async start(controller) {
         try {
-          const generator = self.generateMockStream(options.prompt, userPrompt);
-          for await (const chunk of generator) {
-            controller.enqueue(chunk);
+          for await (const chunk of self.generateMockStream(options.prompt, userPrompt)) {
+            controller.enqueue(chunk as any);
           }
           controller.close();
         } catch (error) {
@@ -494,15 +366,7 @@ export default function App() {
       },
     });
 
-    return {
-      stream,
-      warnings: [],
-      rawCall: {
-        rawPrompt: options.prompt,
-        rawSettings: {},
-      },
-      rawResponse: { headers: {} },
-    };
+    return { stream: stream as any };
   }
 }
 
@@ -511,8 +375,7 @@ export function getLanguageModel() {
 
   if (!apiKey || apiKey === "your-api-key-here") {
     console.log(
-      "ANTHROPIC_API_KEY is not set (or is still the placeholder). " +
-        "Using the mock provider — responses will be canned. " +
+      "ANTHROPIC_API_KEY is not set. Using mock provider — responses will be canned. " +
         "Set a real key in .env to generate components with Claude."
     );
     return new MockLanguageModel("mock-" + MODEL);

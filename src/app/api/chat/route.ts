@@ -1,6 +1,6 @@
 import type { FileNode } from "@/lib/file-system";
 import { VirtualFileSystem } from "@/lib/file-system";
-import { streamText, appendResponseMessages } from "ai";
+import { streamText, convertToModelMessages, UIMessage, stepCountIs } from "ai";
 import { buildStrReplaceTool } from "@/lib/tools/str-replace";
 import { buildFileManagerTool } from "@/lib/tools/file-manager";
 import { prisma } from "@/lib/prisma";
@@ -13,29 +13,35 @@ export async function POST(req: Request) {
     messages,
     files,
     projectId,
-  }: { messages: any[]; files: Record<string, FileNode>; projectId?: string } =
+  }: { messages: UIMessage[]; files: Record<string, FileNode>; projectId?: string } =
     await req.json();
 
-  messages.unshift({
+  let modelMessages: any[];
+  try {
+    modelMessages = await convertToModelMessages(messages);
+  } catch (e: any) {
+    console.error("convertToModelMessages error:", e.message, JSON.stringify(messages, null, 2));
+    return new Response(JSON.stringify({ error: e.message }), { status: 500 });
+  }
+
+  modelMessages.unshift({
     role: "system",
     content: generationPrompt,
     providerOptions: {
       anthropic: { cacheControl: { type: "ephemeral" } },
     },
-  });
+  } as any);
 
-  // Reconstruct the VirtualFileSystem from serialized data
   const fileSystem = new VirtualFileSystem();
   fileSystem.deserializeFromNodes(files);
 
   const model = getLanguageModel();
-  // Use fewer steps for mock provider to prevent repetition
   const isMockProvider = !process.env.ANTHROPIC_API_KEY;
   const result = streamText({
     model,
-    messages,
+    messages: modelMessages,
     maxTokens: 10_000,
-    maxSteps: isMockProvider ? 4 : 40,
+    stopWhen: stepCountIs(isMockProvider ? 4 : 40),
     onError: (err: any) => {
       console.error(err);
     },
@@ -43,32 +49,16 @@ export async function POST(req: Request) {
       str_replace_editor: buildStrReplaceTool(fileSystem),
       file_manager: buildFileManagerTool(fileSystem),
     },
-    onFinish: async ({ response }) => {
-      // Save to project if projectId is provided and user is authenticated
+    onFinish: async () => {
       if (projectId) {
         try {
-          // Check if user is authenticated
           const session = await getSession();
-          if (!session) {
-            console.error("User not authenticated, cannot save project");
-            return;
-          }
-
-          // Get the messages from the response
-          const responseMessages = response.messages || [];
-          // Combine original messages with response messages
-          const allMessages = appendResponseMessages({
-            messages: [...messages.filter((m) => m.role !== "system")],
-            responseMessages,
-          });
+          if (!session) return;
 
           await prisma.project.update({
-            where: {
-              id: projectId,
-              userId: session.userId,
-            },
+            where: { id: projectId, userId: session.userId },
             data: {
-              messages: JSON.stringify(allMessages),
+              messages: JSON.stringify(messages),
               data: JSON.stringify(fileSystem.serialize()),
             },
           });
@@ -79,7 +69,7 @@ export async function POST(req: Request) {
     },
   });
 
-  return result.toDataStreamResponse();
+  return result.toUIMessageStreamResponse();
 }
 
 export const maxDuration = 120;
